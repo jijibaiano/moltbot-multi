@@ -8,6 +8,7 @@ import os
 import json
 import asyncio
 import random
+import re
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from datetime import datetime
@@ -32,9 +33,17 @@ WAHA_URL = os.getenv("WAHA_URL", "https://devlikeaprowaha-production-ed27.up.rai
 WAHA_API_KEY = os.getenv("WAHA_API_KEY", "wak_F051XHMDDPTHRBPS")
 WAHA_SESSION = os.getenv("WAHA_SESSION", "default")
 
+# WordPress / WooCommerce
+WP_URL = os.getenv("WP_URL", "")  # e.g. https://phiphiparadisetravel.com
+WC_CONSUMER_KEY = os.getenv("WC_CONSUMER_KEY", "")
+WC_CONSUMER_SECRET = os.getenv("WC_CONSUMER_SECRET", "")
+
 # Data
 DATA_DIR = Path("/tmp/odile_data")
 CONVERSATIONS_DIR = DATA_DIR / "conversations"
+
+# WordPress product cache
+wp_products_cache = {"products": [], "last_refresh": None}
 
 # ============== LLM CONFIGURATIONS ==============
 
@@ -219,6 +228,105 @@ async def send_message(chat_id: str, text: str):
         "text": text
     })
 
+# ============== WORDPRESS / WOOCOMMERCE ==============
+
+def wp_enabled() -> bool:
+    return bool(WP_URL and WC_CONSUMER_KEY and WC_CONSUMER_SECRET)
+
+async def wc_request(endpoint: str, method: str = "GET", data: dict = None) -> dict | None:
+    """Call WooCommerce REST API v3"""
+    if not wp_enabled():
+        return None
+    try:
+        url = f"{WP_URL.rstrip('/')}/wp-json/wc/v3/{endpoint}"
+        auth = (WC_CONSUMER_KEY, WC_CONSUMER_SECRET)
+        async with httpx.AsyncClient(timeout=30) as client:
+            if method == "GET":
+                resp = await client.get(url, auth=auth, params=data)
+            elif method == "POST":
+                resp = await client.post(url, auth=auth, json=data)
+            else:
+                return None
+            if resp.status_code in (200, 201):
+                return resp.json()
+            else:
+                print(f"WooCommerce {endpoint} error: {resp.status_code} - {resp.text[:200]}")
+    except Exception as e:
+        print(f"WooCommerce {endpoint} error: {e}")
+    return None
+
+async def fetch_wp_products() -> list:
+    """Fetch all published products from WooCommerce"""
+    all_products = []
+    page = 1
+    while True:
+        result = await wc_request("products", "GET", {"per_page": 100, "page": page, "status": "publish"})
+        if not result:
+            break
+        all_products.extend(result)
+        if len(result) < 100:
+            break
+        page += 1
+    return all_products
+
+async def refresh_wp_cache():
+    """Refresh the WordPress products cache"""
+    if not wp_enabled():
+        return
+    products = await fetch_wp_products()
+    if products:
+        wp_products_cache["products"] = products
+        wp_products_cache["last_refresh"] = datetime.now().isoformat()
+        print(f"   WP cache refreshed: {len(products)} products")
+
+def format_wp_products_for_llm() -> str:
+    """Format cached WP products as knowledge for the LLM"""
+    products = wp_products_cache.get("products", [])
+    if not products:
+        return ""
+
+    lines = ["\n## Produits WordPress / WooCommerce\n"]
+    for p in products:
+        name = p.get("name", "")
+        price = p.get("price", "")
+        desc = p.get("short_description", "").replace("<p>", "").replace("</p>", "").strip()
+        sku = p.get("sku", "")
+        stock = p.get("stock_status", "instock")
+        product_id = p.get("id", "")
+
+        line = f"- **{name}**"
+        if price:
+            line += f" - {price}฿"
+        if sku:
+            line += f" (SKU: {sku})"
+        if stock != "instock":
+            line += " [INDISPONIBLE]"
+        if desc:
+            line += f" - {desc}"
+        line += f" [ID:{product_id}]"
+        lines.append(line)
+
+    return "\n".join(lines)
+
+async def create_wc_order(client_phone: str, client_name: str, product_ids: list, note: str = "") -> dict | None:
+    """Create a WooCommerce order"""
+    line_items = [{"product_id": pid, "quantity": 1} for pid in product_ids]
+
+    order_data = {
+        "status": "pending",
+        "billing": {
+            "first_name": client_name or "WhatsApp Client",
+            "phone": client_phone
+        },
+        "line_items": line_items,
+        "customer_note": note or f"Réservation via WhatsApp ({client_phone})"
+    }
+
+    result = await wc_request("orders", "POST", order_data)
+    if result:
+        print(f"WooCommerce order created: #{result.get('id')} for {client_phone}")
+    return result
+
 # ============== LLM FUNCTIONS ==============
 
 def get_active_config():
@@ -322,9 +430,21 @@ async def call_nvidia(messages: list, system: str, model: str, api_key: str) -> 
 async def get_llm_response(messages: list, client_info: dict) -> str:
     """Get response from active LLM"""
     
+    wp_knowledge = format_wp_products_for_llm()
+
+    booking_instructions = ""
+    if wp_enabled():
+        booking_instructions = """
+- Quand le client confirme une réservation, réponds avec EXACTEMENT ce format sur une ligne séparée:
+  BOOKING_REQUEST|product_id|nom_client|note
+  Exemple: BOOKING_REQUEST|42|Jean Dupont|2 adultes, 15 mars
+- Continue la conversation normalement après cette ligne
+"""
+
     system = f"""{SOUL}
 
 {KNOWLEDGE}
+{wp_knowledge}
 
 ## Client
 - Téléphone: {client_info.get('phone', '?')}
@@ -336,7 +456,7 @@ async def get_llm_response(messages: list, client_info: dict) -> str:
 - Détecte la langue et réponds dans cette langue
 - Guide vers la réservation quand approprié
 - Maximum 2-3 paragraphes courts
-"""
+{booking_instructions}"""
 
     provider, config, model, api_key = get_active_config()
     
@@ -383,27 +503,42 @@ async def process_message(chat_id: str, message_id: str, user_message: str, clie
     add_message(client_data, "user", user_message)
     response = await get_llm_response(client_data["messages"], client_data)
     add_message(client_data, "assistant", response)
-    
+
+    # 6b. Detect booking requests in LLM response
+    clean_response = response
+    booking_match = re.search(r'BOOKING_REQUEST\|(\d+)\|([^|]+)\|(.+)', response)
+    if booking_match and wp_enabled():
+        product_id = int(booking_match.group(1))
+        client_name = booking_match.group(2).strip()
+        note = booking_match.group(3).strip()
+        # Remove the booking line from the message sent to user
+        clean_response = re.sub(r'\n?BOOKING_REQUEST\|[^\n]+\n?', '\n', response).strip()
+        # Create WooCommerce order in background
+        order = await create_wc_order(chat_id, client_name, [product_id], note)
+        if order:
+            order_id = order.get("id", "?")
+            clean_response += f"\n\nRéférence réservation : #{order_id}"
+
     # 7. Typing time
-    typing_time = len(response) / random.uniform(30, 50)
+    typing_time = len(clean_response) / random.uniform(30, 50)
     await asyncio.sleep(min(typing_time, 8))
-    
+
     # 8. Stop typing
     await stop_typing(chat_id)
-    
+
     # 9. Pre-send delay
     await asyncio.sleep(random.uniform(0.5, 1.5))
-    
+
     # 10. Send (split if long)
-    if len(response) > 500:
-        parts = response.split('\n\n')
+    if len(clean_response) > 500:
+        parts = clean_response.split('\n\n')
         for i, part in enumerate(parts):
             if part.strip():
                 await send_message(chat_id, part.strip())
                 if i < len(parts) - 1:
                     await asyncio.sleep(random.uniform(1, 2))
     else:
-        await send_message(chat_id, response)
+        await send_message(chat_id, clean_response)
     
     # 11. Save
     save_client(chat_id, client_data)
@@ -471,7 +606,10 @@ async def root():
             "openai": list(LLM_CONFIGS["openai"]["models"].keys()),
             "nvidia": list(LLM_CONFIGS["nvidia"]["models"].keys())
         },
-        "whatsapp": "connected" if WAHA_URL else "not configured"
+        "whatsapp": "connected" if WAHA_URL else "not configured",
+        "wordpress": "connected" if wp_enabled() else "not configured",
+        "wp_products_cached": len(wp_products_cache.get("products", [])),
+        "wp_last_refresh": wp_products_cache.get("last_refresh")
     }
 
 @app.get("/health")
@@ -483,12 +621,12 @@ async def switch_llm(request: Request):
     """Switch LLM at runtime (for testing)"""
     global ACTIVE_LLM, LLM_MODEL
     data = await request.json()
-    
+
     if "provider" in data:
         ACTIVE_LLM = data["provider"]
     if "model" in data:
         LLM_MODEL = data["model"]
-    
+
     provider, config, model, api_key = get_active_config()
     return {
         "status": "switched",
@@ -496,6 +634,54 @@ async def switch_llm(request: Request):
         "model": model,
         "has_key": bool(api_key)
     }
+
+# ============== WORDPRESS ENDPOINTS ==============
+
+@app.get("/wp/products")
+async def wp_products():
+    """List cached WooCommerce products"""
+    if not wp_enabled():
+        return {"status": "error", "message": "WordPress not configured. Set WP_URL, WC_CONSUMER_KEY, WC_CONSUMER_SECRET"}
+    return {
+        "status": "ok",
+        "product_count": len(wp_products_cache.get("products", [])),
+        "last_refresh": wp_products_cache.get("last_refresh"),
+        "products": [
+            {"id": p["id"], "name": p["name"], "price": p.get("price", ""), "sku": p.get("sku", ""), "stock_status": p.get("stock_status", "")}
+            for p in wp_products_cache.get("products", [])
+        ]
+    }
+
+@app.post("/wp/refresh")
+async def wp_refresh():
+    """Force refresh WooCommerce product cache"""
+    if not wp_enabled():
+        return {"status": "error", "message": "WordPress not configured"}
+    await refresh_wp_cache()
+    return {
+        "status": "refreshed",
+        "product_count": len(wp_products_cache.get("products", [])),
+        "last_refresh": wp_products_cache.get("last_refresh")
+    }
+
+@app.post("/wp/order")
+async def wp_create_order(request: Request):
+    """Manually create a WooCommerce order"""
+    if not wp_enabled():
+        return {"status": "error", "message": "WordPress not configured"}
+    data = await request.json()
+    product_ids = data.get("product_ids", [])
+    client_name = data.get("client_name", "")
+    client_phone = data.get("client_phone", "")
+    note = data.get("note", "")
+    if not product_ids:
+        return {"status": "error", "message": "product_ids required"}
+    order = await create_wc_order(client_phone, client_name, product_ids, note)
+    if order:
+        return {"status": "created", "order_id": order.get("id"), "order": order}
+    return {"status": "error", "message": "Failed to create order"}
+
+# ============== STARTUP ==============
 
 @app.on_event("startup")
 async def startup():
@@ -506,6 +692,9 @@ async def startup():
     print(f"   Anthropic: {'✅' if ANTHROPIC_API_KEY else '❌'}")
     print(f"   OpenAI: {'✅' if OPENAI_API_KEY else '❌'}")
     print(f"   NVIDIA: {'✅' if NVIDIA_API_KEY else '❌'}")
+    print(f"   WordPress: {'✅' if wp_enabled() else '❌'}")
+    if wp_enabled():
+        await refresh_wp_cache()
 
 if __name__ == "__main__":
     import uvicorn
