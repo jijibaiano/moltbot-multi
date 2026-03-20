@@ -38,12 +38,16 @@ WP_URL = os.getenv("WP_URL", "")  # e.g. https://phiphiparadisetravel.com
 WC_CONSUMER_KEY = os.getenv("WC_CONSUMER_KEY", "")
 WC_CONSUMER_SECRET = os.getenv("WC_CONSUMER_SECRET", "")
 
+# WP Travel Engine
+WTE_ACCESS_TOKEN = os.getenv("WTE_ACCESS_TOKEN", "")
+WTE_ACCESS_SECRET = os.getenv("WTE_ACCESS_SECRET", "")
+
 # Data
 DATA_DIR = Path("/tmp/odile_data")
 CONVERSATIONS_DIR = DATA_DIR / "conversations"
 
-# WordPress product cache
-wp_products_cache = {"products": [], "last_refresh": None}
+# WordPress product/trip cache
+wp_products_cache = {"products": [], "trips": [], "last_refresh": None}
 
 # ============== LLM CONFIGURATIONS ==============
 
@@ -230,12 +234,18 @@ async def send_message(chat_id: str, text: str):
 
 # ============== WORDPRESS / WOOCOMMERCE ==============
 
-def wp_enabled() -> bool:
+def wc_enabled() -> bool:
     return bool(WP_URL and WC_CONSUMER_KEY and WC_CONSUMER_SECRET)
+
+def wte_enabled() -> bool:
+    return bool(WP_URL and WTE_ACCESS_TOKEN and WTE_ACCESS_SECRET)
+
+def wp_enabled() -> bool:
+    return wc_enabled() or wte_enabled()
 
 async def wc_request(endpoint: str, method: str = "GET", data: dict = None) -> dict | None:
     """Call WooCommerce REST API v3"""
-    if not wp_enabled():
+    if not wc_enabled():
         return None
     try:
         url = f"{WP_URL.rstrip('/')}/wp-json/wc/v3/{endpoint}"
@@ -269,45 +279,6 @@ async def fetch_wp_products() -> list:
         page += 1
     return all_products
 
-async def refresh_wp_cache():
-    """Refresh the WordPress products cache"""
-    if not wp_enabled():
-        return
-    products = await fetch_wp_products()
-    if products:
-        wp_products_cache["products"] = products
-        wp_products_cache["last_refresh"] = datetime.now().isoformat()
-        print(f"   WP cache refreshed: {len(products)} products")
-
-def format_wp_products_for_llm() -> str:
-    """Format cached WP products as knowledge for the LLM"""
-    products = wp_products_cache.get("products", [])
-    if not products:
-        return ""
-
-    lines = ["\n## Produits WordPress / WooCommerce\n"]
-    for p in products:
-        name = p.get("name", "")
-        price = p.get("price", "")
-        desc = p.get("short_description", "").replace("<p>", "").replace("</p>", "").strip()
-        sku = p.get("sku", "")
-        stock = p.get("stock_status", "instock")
-        product_id = p.get("id", "")
-
-        line = f"- **{name}**"
-        if price:
-            line += f" - {price}฿"
-        if sku:
-            line += f" (SKU: {sku})"
-        if stock != "instock":
-            line += " [INDISPONIBLE]"
-        if desc:
-            line += f" - {desc}"
-        line += f" [ID:{product_id}]"
-        lines.append(line)
-
-    return "\n".join(lines)
-
 async def create_wc_order(client_phone: str, client_name: str, product_ids: list, note: str = "") -> dict | None:
     """Create a WooCommerce order"""
     line_items = [{"product_id": pid, "quantity": 1} for pid in product_ids]
@@ -326,6 +297,144 @@ async def create_wc_order(client_phone: str, client_name: str, product_ids: list
     if result:
         print(f"WooCommerce order created: #{result.get('id')} for {client_phone}")
     return result
+
+# ============== WP TRAVEL ENGINE ==============
+
+async def wte_request(endpoint: str, method: str = "GET", data: dict = None) -> dict | list | None:
+    """Call WP Travel Engine REST API v1"""
+    if not wte_enabled():
+        return None
+    try:
+        url = f"{WP_URL.rstrip('/')}/wp-json/wptravelengine/api/v1/{endpoint}"
+        headers = {
+            "Access-Token": WTE_ACCESS_TOKEN,
+            "Access-Secret": WTE_ACCESS_SECRET,
+            "Content-Type": "application/json"
+        }
+        async with httpx.AsyncClient(timeout=30) as client:
+            if method == "GET":
+                resp = await client.get(url, headers=headers, params=data)
+            elif method == "POST":
+                resp = await client.post(url, headers=headers, json=data)
+            else:
+                return None
+            if resp.status_code in (200, 201):
+                return resp.json()
+            else:
+                print(f"WTE {endpoint} error: {resp.status_code} - {resp.text[:200]}")
+    except Exception as e:
+        print(f"WTE {endpoint} error: {e}")
+    return None
+
+async def fetch_wte_trips() -> list:
+    """Fetch all trips from WP Travel Engine"""
+    result = await wte_request("trips")
+    if isinstance(result, list):
+        return result
+    if isinstance(result, dict):
+        return result.get("trips", result.get("data", []))
+    return []
+
+async def create_wte_booking(trip_id: int, client_phone: str, client_name: str, travelers: int = 1, date: str = "", note: str = "") -> dict | None:
+    """Create a booking in WP Travel Engine"""
+    booking_data = {
+        "trip_id": trip_id,
+        "travelers": travelers,
+        "booking_date": date,
+        "customer": {
+            "name": client_name or "WhatsApp Client",
+            "phone": client_phone
+        },
+        "note": note or f"Réservation via WhatsApp ({client_phone})"
+    }
+
+    result = await wte_request("bookings", "POST", booking_data)
+    if result:
+        booking_id = result.get("id", result.get("booking_id", "?"))
+        print(f"WTE booking created: #{booking_id} for {client_phone}")
+    return result
+
+# ============== CACHE & FORMATTING ==============
+
+async def refresh_wp_cache():
+    """Refresh the WordPress products/trips cache"""
+    if not wp_enabled():
+        return
+
+    if wte_enabled():
+        trips = await fetch_wte_trips()
+        if trips:
+            wp_products_cache["trips"] = trips
+            print(f"   WTE cache refreshed: {len(trips)} trips")
+
+    if wc_enabled():
+        products = await fetch_wp_products()
+        if products:
+            wp_products_cache["products"] = products
+            print(f"   WC cache refreshed: {len(products)} products")
+
+    wp_products_cache["last_refresh"] = datetime.now().isoformat()
+
+def format_wp_products_for_llm() -> str:
+    """Format cached WP products/trips as knowledge for the LLM"""
+    lines = []
+
+    # WP Travel Engine trips
+    trips = wp_products_cache.get("trips", [])
+    if trips:
+        lines.append("\n## Excursions WP Travel Engine\n")
+        for t in trips:
+            name = t.get("title", t.get("name", ""))
+            price = t.get("price", t.get("regular_price", ""))
+            duration = t.get("duration", "")
+            trip_id = t.get("id", "")
+            desc = t.get("excerpt", t.get("short_description", ""))
+            if isinstance(desc, str):
+                desc = re.sub(r'<[^>]+>', '', desc).strip()
+
+            line = f"- **{name}**"
+            if price:
+                line += f" - {price}฿"
+            if duration:
+                line += f" ({duration})"
+            if desc:
+                line += f" - {desc[:120]}"
+            line += f" [TRIP_ID:{trip_id}]"
+            lines.append(line)
+
+    # WooCommerce products
+    products = wp_products_cache.get("products", [])
+    if products:
+        lines.append("\n## Produits WooCommerce\n")
+        for p in products:
+            name = p.get("name", "")
+            price = p.get("price", "")
+            desc = p.get("short_description", "").replace("<p>", "").replace("</p>", "").strip()
+            sku = p.get("sku", "")
+            stock = p.get("stock_status", "instock")
+            product_id = p.get("id", "")
+
+            line = f"- **{name}**"
+            if price:
+                line += f" - {price}฿"
+            if sku:
+                line += f" (SKU: {sku})"
+            if stock != "instock":
+                line += " [INDISPONIBLE]"
+            if desc:
+                line += f" - {desc}"
+            line += f" [ID:{product_id}]"
+            lines.append(line)
+
+    return "\n".join(lines) if lines else ""
+
+async def create_booking(client_phone: str, client_name: str, item_id: int, note: str = "", travelers: int = 1, date: str = "") -> dict | None:
+    """Create a booking via WTE or WooCommerce (WTE prioritized)"""
+    if wte_enabled():
+        return await create_wte_booking(item_id, client_phone, client_name, travelers, date, note)
+    elif wc_enabled():
+        return await create_wc_order(client_phone, client_name, [item_id], note)
+    return None
 
 # ============== LLM FUNCTIONS ==============
 
@@ -434,10 +543,12 @@ async def get_llm_response(messages: list, client_info: dict) -> str:
 
     booking_instructions = ""
     if wp_enabled():
-        booking_instructions = """
+        id_label = "TRIP_ID" if wte_enabled() else "product_id"
+        booking_instructions = f"""
 - Quand le client confirme une réservation, réponds avec EXACTEMENT ce format sur une ligne séparée:
-  BOOKING_REQUEST|product_id|nom_client|note
-  Exemple: BOOKING_REQUEST|42|Jean Dupont|2 adultes, 15 mars
+  BOOKING_REQUEST|{id_label}|nom_client|nb_voyageurs|date|note
+  Exemple: BOOKING_REQUEST|42|Jean Dupont|2|2026-03-25|2 adultes, excursion matin
+- Utilise le {id_label} du catalogue ci-dessus
 - Continue la conversation normalement après cette ligne
 """
 
@@ -506,17 +617,19 @@ async def process_message(chat_id: str, message_id: str, user_message: str, clie
 
     # 6b. Detect booking requests in LLM response
     clean_response = response
-    booking_match = re.search(r'BOOKING_REQUEST\|(\d+)\|([^|]+)\|(.+)', response)
+    booking_match = re.search(r'BOOKING_REQUEST\|(\d+)\|([^|]*)\|(\d*)\|([^|]*)\|(.+)', response)
     if booking_match and wp_enabled():
-        product_id = int(booking_match.group(1))
+        item_id = int(booking_match.group(1))
         client_name = booking_match.group(2).strip()
-        note = booking_match.group(3).strip()
+        travelers = int(booking_match.group(3)) if booking_match.group(3) else 1
+        date = booking_match.group(4).strip()
+        note = booking_match.group(5).strip()
         # Remove the booking line from the message sent to user
         clean_response = re.sub(r'\n?BOOKING_REQUEST\|[^\n]+\n?', '\n', response).strip()
-        # Create WooCommerce order in background
-        order = await create_wc_order(chat_id, client_name, [product_id], note)
+        # Create booking via WTE or WooCommerce
+        order = await create_booking(chat_id, client_name, item_id, note, travelers, date)
         if order:
-            order_id = order.get("id", "?")
+            order_id = order.get("id", order.get("booking_id", "?"))
             clean_response += f"\n\nRéférence réservation : #{order_id}"
 
     # 7. Typing time
@@ -607,8 +720,10 @@ async def root():
             "nvidia": list(LLM_CONFIGS["nvidia"]["models"].keys())
         },
         "whatsapp": "connected" if WAHA_URL else "not configured",
-        "wordpress": "connected" if wp_enabled() else "not configured",
-        "wp_products_cached": len(wp_products_cache.get("products", [])),
+        "woocommerce": "connected" if wc_enabled() else "not configured",
+        "wp_travel_engine": "connected" if wte_enabled() else "not configured",
+        "cached_products": len(wp_products_cache.get("products", [])),
+        "cached_trips": len(wp_products_cache.get("trips", [])),
         "wp_last_refresh": wp_products_cache.get("last_refresh")
     }
 
@@ -637,11 +752,26 @@ async def switch_llm(request: Request):
 
 # ============== WORDPRESS ENDPOINTS ==============
 
+@app.get("/wp/trips")
+async def wp_trips():
+    """List cached WP Travel Engine trips"""
+    if not wte_enabled():
+        return {"status": "error", "message": "WP Travel Engine not configured. Set WP_URL, WTE_ACCESS_TOKEN, WTE_ACCESS_SECRET"}
+    return {
+        "status": "ok",
+        "trip_count": len(wp_products_cache.get("trips", [])),
+        "last_refresh": wp_products_cache.get("last_refresh"),
+        "trips": [
+            {"id": t.get("id"), "title": t.get("title", t.get("name", "")), "price": t.get("price", ""), "duration": t.get("duration", "")}
+            for t in wp_products_cache.get("trips", [])
+        ]
+    }
+
 @app.get("/wp/products")
 async def wp_products():
     """List cached WooCommerce products"""
-    if not wp_enabled():
-        return {"status": "error", "message": "WordPress not configured. Set WP_URL, WC_CONSUMER_KEY, WC_CONSUMER_SECRET"}
+    if not wc_enabled():
+        return {"status": "error", "message": "WooCommerce not configured. Set WP_URL, WC_CONSUMER_KEY, WC_CONSUMER_SECRET"}
     return {
         "status": "ok",
         "product_count": len(wp_products_cache.get("products", [])),
@@ -654,32 +784,35 @@ async def wp_products():
 
 @app.post("/wp/refresh")
 async def wp_refresh():
-    """Force refresh WooCommerce product cache"""
+    """Force refresh WP Travel Engine trips and/or WooCommerce products"""
     if not wp_enabled():
         return {"status": "error", "message": "WordPress not configured"}
     await refresh_wp_cache()
     return {
         "status": "refreshed",
+        "trip_count": len(wp_products_cache.get("trips", [])),
         "product_count": len(wp_products_cache.get("products", [])),
         "last_refresh": wp_products_cache.get("last_refresh")
     }
 
-@app.post("/wp/order")
-async def wp_create_order(request: Request):
-    """Manually create a WooCommerce order"""
+@app.post("/wp/booking")
+async def wp_create_booking(request: Request):
+    """Manually create a booking (WTE or WooCommerce)"""
     if not wp_enabled():
         return {"status": "error", "message": "WordPress not configured"}
     data = await request.json()
-    product_ids = data.get("product_ids", [])
+    item_id = data.get("trip_id") or data.get("product_id")
     client_name = data.get("client_name", "")
     client_phone = data.get("client_phone", "")
     note = data.get("note", "")
-    if not product_ids:
-        return {"status": "error", "message": "product_ids required"}
-    order = await create_wc_order(client_phone, client_name, product_ids, note)
-    if order:
-        return {"status": "created", "order_id": order.get("id"), "order": order}
-    return {"status": "error", "message": "Failed to create order"}
+    travelers = data.get("travelers", 1)
+    date = data.get("date", "")
+    if not item_id:
+        return {"status": "error", "message": "trip_id or product_id required"}
+    result = await create_booking(client_phone, client_name, int(item_id), note, travelers, date)
+    if result:
+        return {"status": "created", "booking": result}
+    return {"status": "error", "message": "Failed to create booking"}
 
 # ============== STARTUP ==============
 
@@ -692,7 +825,8 @@ async def startup():
     print(f"   Anthropic: {'✅' if ANTHROPIC_API_KEY else '❌'}")
     print(f"   OpenAI: {'✅' if OPENAI_API_KEY else '❌'}")
     print(f"   NVIDIA: {'✅' if NVIDIA_API_KEY else '❌'}")
-    print(f"   WordPress: {'✅' if wp_enabled() else '❌'}")
+    print(f"   WP Travel Engine: {'✅' if wte_enabled() else '❌'}")
+    print(f"   WooCommerce: {'✅' if wc_enabled() else '❌'}")
     if wp_enabled():
         await refresh_wp_cache()
 
