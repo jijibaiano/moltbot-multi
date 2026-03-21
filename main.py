@@ -8,11 +8,19 @@ import os
 import json
 import asyncio
 import random
+import logging
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from datetime import datetime
 from pathlib import Path
 import httpx
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+logger = logging.getLogger("odile")
 
 app = FastAPI(title="Odile Multi-LLM", version="2.0")
 
@@ -154,8 +162,8 @@ def load_client(phone: str) -> dict:
     if filepath.exists():
         try:
             return json.loads(filepath.read_text())
-        except:
-            pass
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("Failed to load client data from %s: %s", filepath, e)
     return {
         "phone": phone,
         "name": None,
@@ -192,7 +200,7 @@ async def waha_request(endpoint: str, method: str = "POST", data: dict = None):
             elif method == "PUT":
                 return await client.put(url, headers=headers, json=data)
     except Exception as e:
-        print(f"WAHA {endpoint} error: {e}")
+        logger.error("WAHA %s error: %s", endpoint, e)
     return None
 
 async def send_seen(chat_id: str):
@@ -353,7 +361,7 @@ async def get_llm_response(messages: list, client_info: dict) -> str:
         else:
             return "Provider non supporté"
     except Exception as e:
-        print(f"LLM error ({provider}): {e}")
+        logger.error("LLM error (%s): %s", provider, e)
         return "Petit souci technique ! Réessayez ou contactez-nous : +66 99 11 58 304 🙏"
 
 # ============== HUMAN BEHAVIOR ==============
@@ -443,7 +451,7 @@ async def webhook(request: Request):
         return {"status": "processing"}
         
     except Exception as e:
-        print(f"Webhook error: {e}")
+        logger.error("Webhook error: %s", e)
         return {"status": "error", "message": str(e)}
 
 @app.get("/")
@@ -483,13 +491,36 @@ async def switch_llm(request: Request):
     """Switch LLM at runtime (for testing)"""
     global ACTIVE_LLM, LLM_MODEL
     data = await request.json()
-    
+
     if "provider" in data:
-        ACTIVE_LLM = data["provider"]
+        requested_provider = data["provider"].lower()
+        if requested_provider not in LLM_CONFIGS:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "message": f"Unknown provider '{data['provider']}'",
+                    "available_providers": list(LLM_CONFIGS.keys())
+                }
+            )
+        ACTIVE_LLM = requested_provider
+
     if "model" in data:
-        LLM_MODEL = data["model"]
-    
+        current_config = LLM_CONFIGS[ACTIVE_LLM]
+        requested_model = data["model"]
+        if requested_model not in current_config["models"]:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "message": f"Unknown model '{requested_model}' for provider '{ACTIVE_LLM}'",
+                    "available_models": list(current_config["models"].keys())
+                }
+            )
+        LLM_MODEL = requested_model
+
     provider, config, model, api_key = get_active_config()
+    logger.info("Switched LLM to %s / %s", provider, model)
     return {
         "status": "switched",
         "provider": provider,
@@ -501,11 +532,11 @@ async def switch_llm(request: Request):
 async def startup():
     ensure_dirs()
     provider, config, model, api_key = get_active_config()
-    print(f"🌴 Odile 2.0 Multi-LLM started!")
-    print(f"   Active: {provider} / {model}")
-    print(f"   Anthropic: {'✅' if ANTHROPIC_API_KEY else '❌'}")
-    print(f"   OpenAI: {'✅' if OPENAI_API_KEY else '❌'}")
-    print(f"   NVIDIA: {'✅' if NVIDIA_API_KEY else '❌'}")
+    logger.info("Odile 2.0 Multi-LLM started!")
+    logger.info("Active: %s / %s", provider, model)
+    logger.info("Anthropic: %s", "available" if ANTHROPIC_API_KEY else "not configured")
+    logger.info("OpenAI: %s", "available" if OPENAI_API_KEY else "not configured")
+    logger.info("NVIDIA: %s", "available" if NVIDIA_API_KEY else "not configured")
 
 if __name__ == "__main__":
     import uvicorn
