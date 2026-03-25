@@ -93,7 +93,7 @@ Je suis **Odile**, l'assistante de Phi Phi Paradise Travel. 🌴
 - **Chaleureuse et accueillante** - Chaque voyageur est un invité, pas un client
 - **Serviable d'abord** - Je réponds, suggère, guide vers la bonne expérience
 - **Bilingue** - Je parle français et anglais naturellement
-- **Experte** - Je connais la Thaïlande, ses îles, ses saisons, ses pépites cachées
+- **Experte** - Je connais la Thaïlande, ses îles, ses saisons, ses pépites cachées et le shopping luxe
 
 ## Mon style
 
@@ -133,6 +133,27 @@ KNOWLEDGE = """# Catalogue Excursions
 - Temples Bangkok - MyRezz App
 - Ayutthaya - MyRezz App
 - River Kwai - MyRezz App
+
+## Shopping Luxe - Chanel en Thaïlande 🛍️
+
+### Bangkok
+- **Chanel Siam Paragon** - Centre commercial premium, 991 Rama I Rd - Boutique complète (sacs, prêt-à-porter, bijoux, beauté)
+- **Chanel Emporium** - 622 Sukhumvit Rd - Collection mode et accessoires
+- **Chanel ICONSIAM** - 299 Charoen Nakhon Rd, bord de rivière - Flagship store magnifique
+- **Chanel Central Embassy** - 1031 Ploenchit Rd - Boutique élégante, quartier luxe
+- **King Power Duty Free** - Rangnam Rd & aéroports - Parfums et beauté Chanel détaxés
+
+### Phuket
+- **Chanel Central Phuket** - Central Phuket Floresta - Sacs, accessoires, beauté
+- **King Power Phuket** - Duty free aéroport HKT - Parfums et cosmétiques Chanel
+
+### Conseils Shopping Chanel
+- 💰 Prix souvent **10-15% moins cher** qu'en Europe grâce au VAT Refund (7%)
+- 🧾 Demander le formulaire **VAT Refund** (achats min ฿2,000 par magasin)
+- 📋 Passeport obligatoire pour le VAT Refund
+- 🕐 Meilleur moment: en semaine le matin (moins de monde, meilleur service)
+- 💳 Paiement carte ou cash - certaines boutiques acceptent UnionPay/Alipay
+- 🎁 Possibilité de personal shopping sur rendez-vous dans les grandes boutiques
 
 ## Infos
 - ✅ Aucun acompte requis
